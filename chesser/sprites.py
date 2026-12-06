@@ -18,6 +18,8 @@ import chess
 import numpy as np
 from PIL import Image
 
+from .config import cache_dir
+
 TRANSPARENT, OUTLINE, FILL, SHADOW, HIGHLIGHT, DETAIL = range(6)
 
 SVG_MIN_SIZE = 10
@@ -44,32 +46,53 @@ _LETTER = {chess.PAWN: "P", chess.KNIGHT: "N", chess.BISHOP: "B", chess.ROOK: "R
 
 
 @lru_cache(maxsize=None)
-def svg_sprite(piece_type, color, n):
-    """Tone map (n, n) of the Lichess cburnett piece, rasterized at size n.
+def _svg_sprites_all(n):
+    """All 12 cburnett piece tone maps (12, n, n) uint8, cached on disk to avoid importing cairosvg."""
+    cache_path = cache_dir() / f"sprites_v1_{n}.npy"
+    if cache_path.exists():
+        try:
+            arr = np.load(cache_path)
+            if arr.shape == (12, n, n) and arr.dtype == np.uint8:
+                return arr
+        except Exception:
+            pass
 
-    Rendered supersampled; a pixel belongs to the piece when it is at least 40%
-    covered. The silhouette always gets a dark outline ring (Lichess's own stroke
-    is thinner than a pixel at small sizes). Inside, white pieces keep their dark
-    lines as outline colour, black pieces their light lines as detail.
-    """
     import cairosvg
 
     ss = 4
-    name = ("w" if color == chess.WHITE else "b") + _LETTER[piece_type] + ".svg"
-    png = cairosvg.svg2png(url=str(PIECE_DIR / name), output_width=n * ss, output_height=n * ss)
-    rgba = np.asarray(Image.open(io.BytesIO(png)).convert("RGBA"), dtype=np.float64) / 255
-    alpha = rgba[..., 3].reshape(n, ss, n, ss).mean((1, 3))
-    lum = (luminance(rgba[..., :3]) * rgba[..., 3]).reshape(n, ss, n, ss).mean((1, 3)) / np.maximum(alpha, 1e-9)
-    body = alpha >= 0.4
-    inner = body
-    for _ in range(max(1, round(n / 24))):  # Lichess's stroke vanishes at small sizes: draw our own ring
-        inner = _erode(inner)
-    tones = np.where(body, OUTLINE, TRANSPARENT).astype(np.uint8)
-    if color == chess.WHITE:
-        tones[inner] = np.where(lum[inner] >= 0.5, FILL, OUTLINE)
-    else:
-        tones[inner] = np.where(lum[inner] < 0.5, FILL, DETAIL)
-    return tones
+    out = np.empty((12, n, n), dtype=np.uint8)
+    for opt in range(1, NUM_OPTIONS):
+        color = chess.WHITE if opt <= 6 else chess.BLACK
+        piece_type = (opt - 1) % 6 + 1
+        name = ("w" if color == chess.WHITE else "b") + _LETTER[piece_type] + ".svg"
+        png = cairosvg.svg2png(url=str(PIECE_DIR / name), output_width=n * ss, output_height=n * ss)
+        rgba = np.asarray(Image.open(io.BytesIO(png)).convert("RGBA"), dtype=np.float64) / 255
+        alpha = rgba[..., 3].reshape(n, ss, n, ss).mean((1, 3))
+        lum = (luminance(rgba[..., :3]) * rgba[..., 3]).reshape(n, ss, n, ss).mean((1, 3)) / np.maximum(alpha, 1e-9)
+        body = alpha >= 0.4
+        inner = body
+        for _ in range(max(1, round(n / 24))):  # Lichess's stroke vanishes at small sizes: draw our own ring
+            inner = _erode(inner)
+        tones = np.where(body, OUTLINE, TRANSPARENT).astype(np.uint8)
+        if color == chess.WHITE:
+            tones[inner] = np.where(lum[inner] >= 0.5, FILL, OUTLINE)
+        else:
+            tones[inner] = np.where(lum[inner] < 0.5, FILL, DETAIL)
+        out[opt - 1] = tones
+    try:
+        tmp = cache_path.with_suffix(".tmp.npy")
+        np.save(tmp, out)
+        tmp.replace(cache_path)
+    except OSError:
+        pass
+    return out
+
+
+@lru_cache(maxsize=None)
+def svg_sprite(piece_type, color, n):
+    """Tone map (n, n) of the Lichess cburnett piece, rasterized at size n."""
+    idx = (piece_type - 1) + (0 if color == chess.WHITE else 6)
+    return _svg_sprites_all(n)[idx]
 
 
 @lru_cache(maxsize=None)

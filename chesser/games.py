@@ -30,13 +30,22 @@ def _load_kernel():
     """Compile (when match.c changed) and load the search kernel; zstd support needs libzstd."""
     src, lib = HERE / "match.c", cache_dir() / "_match.so"
     if not lib.exists() or lib.stat().st_mtime < src.stat().st_mtime:
-        cmd = ["cc", "-O3", "-mavx2", "-fopenmp", "-shared", "-fPIC", str(src), "-o", str(lib)]
+        tmp = lib.with_suffix(f".tmp.{os.getpid()}.so")
+        cmd = ["cc", "-O3", "-mavx2", "-mfma", "-mbmi2", "-mpopcnt", "-fopenmp",
+               "-shared", "-fPIC", str(src), "-o", str(tmp)]
         if subprocess.run(cmd + ["-DHAVE_ZSTD", "-lzstd"], capture_output=True).returncode:
             subprocess.run(cmd, check=True)  # no libzstd: compressed shards stay unreadable
+        os.replace(tmp, lib)
     so = ctypes.CDLL(str(lib))
     p, i64, i32 = ctypes.c_void_p, ctypes.c_int64, ctypes.c_int
     so.top_matches.restype = i32
     so.top_matches.argtypes = [p, p, p, i64, i64, p, i32, i32, i32, p, p, p]
+    so.sample_basis_minmax.restype = None
+    so.sample_basis_minmax.argtypes = [p, p, p, i64, i64, i32, p, i32, i32, p, p, p]
+    so.top_matches_svd.restype = i32
+    so.top_matches_svd.argtypes = [p, p, p, i64, i64, p, p, p, p, i32, i32, i32, i32, p, p, p, p]
+    so.rescore_exact_c.restype = None
+    so.rescore_exact_c.argtypes = [p, p, p, i32, i32, p]
     so.decode_unit.restype = i32
     so.decode_unit.argtypes = [p, p, i64, i64, p]
     so.unit_bound.restype = i64
@@ -149,6 +158,7 @@ class Shard:
         self.game = np.memmap(self.path / "game.bin", dtype=np.uint32, mode="r")
         self.ply = np.memmap(self.path / "ply.bin", dtype=np.uint16, mode="r")
         self.offsets = np.memmap(self.path / "offsets.bin", dtype=np.uint64, mode="r")
+        self._games_fh = None
 
     def codes(self, slots):
         """Option codes (len(slots), 64) for the given slot indices."""
@@ -168,9 +178,10 @@ class Shard:
 
     def info(self, slot):
         gid = int(self.game[slot])
-        with open(self.path / "games.jsonl", "rb") as f:
-            f.seek(int(self.offsets[gid]))
-            headers = json.loads(f.readline())
+        if self._games_fh is None:
+            self._games_fh = open(self.path / "games.jsonl", "rb")
+        self._games_fh.seek(int(self.offsets[gid]))
+        headers = json.loads(self._games_fh.readline())
         ply = int(self.ply[slot])
         site = headers.get("Site", "")
         if site.startswith("https://lichess.org/"):
@@ -197,35 +208,158 @@ class GameIndex:
     def __len__(self):
         return sum(s.n for s in self.shards)
 
-    def top_matches(self, tables, k=32, min_pieces=0):
+    def _prepare_svd(self, tables, min_pieces, D=12):
+        """Factor (R, 64, 13) tables into D quantized basis tables + int8 region weights via fast randomized SVD."""
+        R = len(tables)
+        d = tables - tables.min(2, keepdims=True)
+        scale = 1.0 / np.maximum(d.max((1, 2)), 1e-9)
+        dn = np.ascontiguousarray((d * scale[:, None, None]).reshape(R, 64 * NUM_OPTIONS), dtype=np.float32)
+
+        # Fast deterministic randomized SVD for top-D singular vectors (~2 ms vs ~120 ms full SVD).
+        oversample = min(R, D + 12)
+        rng = np.random.default_rng(0)
+        omega = rng.standard_normal((dn.shape[1], oversample), dtype=np.float32)
+        Y = dn @ omega
+        Q, _ = np.linalg.qr(Y, mode="reduced")
+        for _ in range(2):
+            Q, _ = np.linalg.qr(dn @ (dn.T @ Q), mode="reduced")
+        B = Q.T @ dn  # (oversample, 832)
+        Ub, S, Vt = np.linalg.svd(B, full_matrices=False)
+        U = (Q @ Ub[:, :D]).astype(np.float64)
+        S = S[:D].astype(np.float64)
+        Vt = Vt[:D].astype(np.float64)
+
+        # Quantize basis vectors to 0..127 (2-square u8 SIMD accumulation -> max sum 8128).
+        qV = np.full((D, 64, 16), 127, dtype=np.uint8)
+        v_scales = np.empty(D, dtype=np.float64)
+        for j in range(D):
+            vj = Vt[j].reshape(64, NUM_OPTIONS)
+            vd = vj - vj.min(1, keepdims=True)
+            vsc = 127.0 / max(float(vd.max()), 1e-9)
+            qV[j, :, :NUM_OPTIONS] = np.round(vd * vsc).astype(np.uint8)
+            v_scales[j] = vsc
+        qV = np.ascontiguousarray(qV)
+
+        # Estimate empirical [p_lo, p_hi] from up to 256 blocks using AVX2 (< 0.5 ms), with generous
+        # 35% tail padding so extreme best-matching positions never saturate/clip to 0 or 255.
+        s0 = self.shards[0]
+        max_blk = min(256, s0.nblocks)
+        s_min = np.empty(D, dtype=np.uint16)
+        s_max = np.empty(D, dtype=np.uint16)
+        cnt = ctypes.c_int(0)
+        self.kernel.sample_basis_minmax(
+            None if s0.compressed else s0.blocks.ctypes.data,
+            s0.zdata.ctypes.data if s0.compressed else None,
+            s0.zoff.ctypes.data if s0.compressed else None,
+            s0.nblocks, s0.n, int(min_pieces),
+            qV.ctypes.data, int(D), int(max_blk),
+            s_min.ctypes.data, s_max.ctypes.data, ctypes.byref(cnt),
+        )
+        n_samp = cnt.value
+        p_lo = np.empty(D, dtype=np.uint16)
+        p_mul = np.empty(D, dtype=np.uint16)
+        p_step = np.empty(D, dtype=np.float64)
+        for j in range(D):
+            max_theo = float(qV[j, :, :NUM_OPTIONS].max(1).sum())
+            if n_samp >= 64:
+                lo = float(s_min[j])
+                hi = float(s_max[j])
+                pad = 0.35 * max(hi - lo, 64.0)
+                lo = max(0.0, lo - pad)
+                hi = min(max_theo, hi + pad)
+            else:
+                lo = 0.0
+                hi = max_theo
+            span = max(hi - lo, 256.0)
+            mul = min(65535, max(1, int(round(255.0 * 65536.0 / span))))
+            p_lo[j] = int(round(lo))
+            p_mul[j] = mul
+            p_step[j] = (65536.0 / mul) / v_scales[j]
+
+        # Region weights scaled so max(pos_sum, neg_sum) <= 127 (zero int16 overflow in vpmaddubsw).
+        W_f = (U * S[None, :]) * p_step[None, :]
+        W_i8 = np.empty((R, D), dtype=np.int8)
+        for r in range(R):
+            wr = W_f[r]
+            pos = float(wr[wr > 0].sum())
+            neg = float((-wr[wr < 0]).sum())
+            denom = max(pos, neg, 1e-9)
+            wi = np.round(wr * (126.0 / denom)).astype(np.int32)
+            while max(int(wi[wi > 0].sum()), int((-wi[wi < 0]).sum())) > 127:
+                wi = np.trunc(wi * 0.95).astype(np.int32)
+            W_i8[r] = wi.astype(np.int8)
+        return qV, np.ascontiguousarray(p_lo), np.ascontiguousarray(p_mul), np.ascontiguousarray(W_i8)
+
+    def top_matches(self, tables, k=32, min_pieces=0, include_packed=False):
         """Best k (exact error, (shard, slot)) per region, sorted ascending.
 
-        Positions with fewer than min_pieces pieces are skipped inside the search,
-        so they never crowd better qualifying candidates out of the shortlist.
+        If include_packed is True, returns (exact error, (shard, slot), packed_bytes)
+        so callers avoid re-reading or re-decompressing shard blocks.
         """
-        R = len(tables)
-        q = np.ascontiguousarray(quantize(tables))
+        tables_f64 = np.ascontiguousarray(tables, dtype=np.float64)
+        R = len(tables_f64)
+        use_svd = R > 24
+        D = 16
+        k_search = max(k, 128) if use_svd else k
+        if use_svd:
+            qV, p_lo, p_mul, W_i8 = self._prepare_svd(tables_f64, min_pieces, D=D)
+            shared_worst = np.full(R, 32767, dtype=np.int16)
+        else:
+            q = np.ascontiguousarray(quantize(tables_f64))
+
         cands = [[] for _ in range(R)]
+        exact_all = np.empty((R, k_search), dtype=np.float64)
         for si, shard in enumerate(self.shards):
-            out_s = np.empty((R, k), dtype=np.uint16)
-            out_i = np.empty((R, k), dtype=np.int64)
-            out_p = np.empty((R, k, 32), dtype=np.uint8)
-            rc = self.kernel.top_matches(
-                None if shard.compressed else shard.blocks.ctypes.data,
-                shard.zdata.ctypes.data if shard.compressed else None,
-                shard.zoff.ctypes.data if shard.compressed else None,
-                shard.nblocks, shard.n, q.ctypes.data, R, k, min_pieces,
-                out_s.ctypes.data, out_i.ctypes.data, out_p.ctypes.data)
+            out_i = np.empty((R, k_search), dtype=np.int64)
+            out_p = np.empty((R, k_search, 32), dtype=np.uint8)
+            if use_svd:
+                out_s = np.empty((R, k_search), dtype=np.int16)
+                rc = self.kernel.top_matches_svd(
+                    None if shard.compressed else shard.blocks.ctypes.data,
+                    shard.zdata.ctypes.data if shard.compressed else None,
+                    shard.zoff.ctypes.data if shard.compressed else None,
+                    shard.nblocks, shard.n,
+                    qV.ctypes.data, p_lo.ctypes.data, p_mul.ctypes.data, W_i8.ctypes.data,
+                    R, D, k_search, min_pieces,
+                    shared_worst.ctypes.data,
+                    out_s.ctypes.data, out_i.ctypes.data, out_p.ctypes.data,
+                )
+            else:
+                out_s = np.empty((R, k_search), dtype=np.uint16)
+                rc = self.kernel.top_matches(
+                    None if shard.compressed else shard.blocks.ctypes.data,
+                    shard.zdata.ctypes.data if shard.compressed else None,
+                    shard.zoff.ctypes.data if shard.compressed else None,
+                    shard.nblocks, shard.n, q.ctypes.data, R, k_search, min_pieces,
+                    out_s.ctypes.data, out_i.ctypes.data, out_p.ctypes.data,
+                )
             if rc == -2:
                 raise IOError(f"{shard.path}: corrupt or unreadable compressed blocks")
             if rc:
                 raise MemoryError("match kernel allocation failed")
+            # Exact float64 rescore in C+OpenMP (< 1 ms).
+            self.kernel.rescore_exact_c(
+                tables_f64.ctypes.data, out_p.ctypes.data, out_i.ctypes.data,
+                R, k_search, exact_all.ctypes.data,
+            )
+            order = np.argsort(exact_all, axis=1)[:, :k]
+            valid = out_i >= 0
+            raw_p = out_p.tobytes() if include_packed else None
+            row_stride = k_search * 32
             for r in range(R):
-                keep = out_i[r] >= 0
-                slots = out_i[r][keep]
-                if len(slots) == 0:
+                ord_r = order[r]
+                val_r = valid[r, ord_r]
+                keep = ord_r[val_r]
+                if len(keep) == 0:
                     continue
-                codes = unpack(out_p[r][keep]).astype(np.int64)
-                exact = tables[r][np.arange(64), codes].sum(1)
-                cands[r].extend(zip(exact.tolist(), [(si, int(s)) for s in slots]))
-        return [sorted(c)[:k] for c in cands]
+                errs = exact_all[r, keep].tolist()
+                slots = out_i[r, keep].tolist()
+                if include_packed:
+                    base = r * row_stride
+                    p_bytes = [raw_p[base + j * 32:base + (j + 1) * 32] for j in keep.tolist()]
+                    cands[r].extend(zip(errs, [(si, s) for s in slots], p_bytes))
+                else:
+                    cands[r].extend(zip(errs, [(si, s) for s in slots]))
+        if len(self.shards) == 1:
+            return cands
+        return [sorted(c, key=lambda x: x[0])[:k] for c in cands]

@@ -10,9 +10,9 @@ from pathlib import Path
 import chess
 import numpy as np
 
-from . import download, engine, legality, played
+from . import download, engine, legality, played, view
 from .config import data_dir
-from .games import GameIndex, build_shard, compress_shard
+from .games import GameIndex, build_shard, compress_shard, unpack
 from .sprites import THEMES
 
 
@@ -25,26 +25,30 @@ def prepare(path, palette, a):
     """Load, score and synthesize one image."""
     t0 = time.time()
     target, boards_high, cropped = engine.load_target(path, a.boards, a.boards_high, a.square_size)
-    target = engine.fit_contrast(target, palette)
-    cost, choice, light = engine.square_costs(target, palette, a.smooth, a.smooth_radius)
+    lut = engine.fit_contrast_lut(target, palette)
+    cost, choice, light = engine.square_costs(target, palette, a.smooth, a.smooth_radius, lut=lut)
     coords = [(br, bc) for br in range(boards_high) for bc in range(a.boards)]
     board_px = 8 * a.square_size
     entries = []
     if a.generate == "played":
-        tables = np.stack([engine.board_cost(cost, br, bc) for br, bc in coords])
-        results = played.synthesize(tables, a.beam, a.max_plies, a.min_plies, a.plausibility,
-                                    a.max_promotions, a.seed, a.workers)
-        for (br, bc), (opts, err, board, san) in zip(coords, results):
-            entries.append({"row": br, "col": bc, "source": "played", "opts": opts, "turn": board.turn,
-                            "synthetic_error": err, "error": err, "moves": played.pgn_moves(san)})
+        tables = np.ascontiguousarray(
+            cost.reshape(boards_high, 8, a.boards, 8, 13).transpose(0, 2, 1, 3, 4)[:, :, ::-1, :, :]
+            .reshape(boards_high * a.boards, 64, 13)
+        )
+        results = played.synthesize_fast(tables, a.beam, a.max_plies, a.min_plies, a.plausibility,
+                                         a.max_promotions, a.seed, a.workers)
+        for (br, bc), (opts, err, turn, fen, san) in zip(coords, results):
+            entries.append({"row": br, "col": bc, "source": "played", "opts": opts, "turn": turn,
+                            "fen": fen, "synthetic_error": err, "error": err, "moves": played.pgn_moves(san)})
     else:
-        results = engine.synthesize_all(cost, boards_high, a.boards, a.iters, a.seed, a.workers, a.max_promotions)
-        for (br, bc), (opts, err) in zip(coords, results):
-            board = engine.opts_to_board(opts)
-            entries.append({"row": br, "col": bc, "source": "synthetic", "opts": opts, "turn": board.turn,
-                            "synthetic_error": err, "error": err})
+        out_opts, out_turn, out_err = engine.synthesize_all_fast(
+            cost, boards_high, a.boards, a.iters, a.seed, a.workers, a.max_promotions)
+        for idx, (br, bc) in enumerate(coords):
+            err = float(out_err[idx])
+            entries.append({"row": br, "col": bc, "source": "synthetic", "opts": out_opts[idx],
+                            "turn": bool(out_turn[idx]), "synthetic_error": err, "error": err})
     print(f"{path}: {a.boards}x{boards_high} boards ({a.boards * board_px}x{boards_high * board_px} px), "
-          f"{cropped:.1%} cropped, synthesized in {time.time() - t0:.1f}s")
+          f"{cropped:.1%} cropped, synthesized in {time.time() - t0:.2f}s")
     return {"path": path, "boards_high": boards_high, "cost": cost, "choice": choice, "light": light,
             "coords": coords, "entries": entries}
 
@@ -59,17 +63,29 @@ def assign_games(img, matches, index, a):
     best_fit = np.array([(synth[r] + floor) / (m[0][0] + floor) if m else 0.0 for r, m in enumerate(matches)])
     used = set()  # positions by content: the same position can appear in several shards
     for r in np.argsort(-best_fit):
-        for err, (si, slot) in matches[r]:
+        for item in matches[r]:
+            err, (si, slot) = item[0], item[1]
             if (synth[r] + floor) / (err + floor) < a.threshold:
                 break
             shard = index.shards[si]
-            codes = shard.codes([slot])[0]
-            if codes.tobytes() in used or np.count_nonzero(codes) < a.game_min_pieces:
-                continue
-            used.add(codes.tobytes())
-            entries[r].update(source="game", opts=codes.tolist(), turn=shard.turn(slot),
+            if len(item) > 2:
+                pbytes = item[2]
+                if pbytes in used:
+                    continue
+                codes = unpack(np.frombuffer(pbytes, dtype=np.uint8)[None, :])[0]
+                if np.count_nonzero(codes) < a.game_min_pieces:
+                    continue
+                used.add(pbytes)
+            else:
+                codes = shard.codes([slot])[0]
+                key = codes.tobytes()
+                if key in used or np.count_nonzero(codes) < a.game_min_pieces:
+                    continue
+                used.add(key)
+            entries[r].update(source="game", opts=codes, turn=shard.turn(slot),
                               error=err, game=shard.info(slot))
             entries[r].pop("moves", None)
+            entries[r].pop("fen", None)
             break
     print(f"{img['path']}: best game fit per board median {np.median(best_fit):.3f}, max {best_fit.max():.3f}; "
           f"{len(used)}/{len(entries)} boards from real games (threshold {a.threshold})")
@@ -83,27 +99,35 @@ def output_paths(path, a):
 
 def write(img, palette, a):
     out_path, json_path = output_paths(img["path"], a)
-    grid = np.zeros((img["boards_high"] * 8, a.boards * 8), dtype=np.int64)
+    entries = img["entries"]
+    bh, bw = img["boards_high"], a.boards
+    opts_all = np.asarray([e["opts"] for e in entries], dtype=np.uint8)
+    turns_all = np.fromiter((1 if e["turn"] else 0 for e in entries), dtype=np.int8, count=len(entries))
+    bad = engine.verify_boards(opts_all, turns_all, max_promotions=8)
+    if bad >= 0:
+        e = entries[bad]
+        reasons = legality.problems(engine.opts_to_board(e["opts"], e["turn"]))
+        raise RuntimeError(f"board {e['row']},{e['col']} failed legality: {reasons}")
+
+    grid = opts_all.reshape(bh, bw, 8, 8)[:, :, ::-1, :].transpose(0, 2, 1, 3).reshape(bh * 8, bw * 8)
     out_boards = []
-    for e in img["entries"]:
-        board = engine.opts_to_board(e["opts"], e["turn"])
-        reasons = legality.problems(board)
-        if reasons:
-            raise RuntimeError(f"board {e['row']},{e['col']} failed legality: {reasons}")
-        engine.place_board(grid, e["row"], e["col"], e["opts"])
-        rec = {"row": e["row"], "col": e["col"], "fen": board.fen(), "source": e["source"],
+    floor = 64 * a.fit_floor
+    for idx, e in enumerate(entries):
+        fen = e.get("fen") or engine.opts_to_fen(opts_all[idx].tolist(), e["turn"])
+        rec = {"row": e["row"], "col": e["col"], "fen": fen, "source": e["source"],
                "rmse": round(float(np.sqrt(e["error"] / 64)), 2)}
         if "moves" in e:
             rec["moves"] = e["moves"]
         if e["source"] == "game":
-            rec["fit"] = round(float((e["synthetic_error"] + 64 * a.fit_floor) / (e["error"] + 64 * a.fit_floor)), 3)
+            rec["fit"] = round(float((e["synthetic_error"] + floor) / (e["error"] + floor)), 3)
             rec["game"] = e["game"]
         out_boards.append(rec)
 
-    engine.render(palette, grid, img["choice"], img["light"], a.scale,
-                  a.grid, a.grid_color, a.grid_opacity).save(out_path)
+    arr = engine.render_array(palette, grid, img["choice"], img["light"], a.scale,
+                              a.grid, a.grid_color, a.grid_opacity)
+    engine.save_image(arr, out_path)
     with open(json_path, "w") as f:
-        json.dump({"boards_wide": a.boards, "boards_high": img["boards_high"], "boards": out_boards}, f, indent=1)
+        json.dump({"boards_wide": a.boards, "boards_high": bh, "boards": out_boards}, f, indent=1)
     n_game = sum(b["source"] == "game" for b in out_boards)
     print(f"wrote {out_path} and {json_path}: {len(out_boards)} legal boards ({n_game} from real games)")
 
@@ -119,12 +143,18 @@ def cmd_convert(a):
     if a.games is not None:
         # One pass over the index serves every board of every image.
         index = GameIndex(a.games or data_dir() / "index")
-        tables = np.concatenate([np.stack([engine.board_cost(img["cost"], br, bc) for br, bc in img["coords"]])
-                                 for img in images])
+        tables = np.concatenate([
+            np.ascontiguousarray(
+                img["cost"].reshape(img["boards_high"], 8, a.boards, 8, 13)
+                .transpose(0, 2, 1, 3, 4)[:, :, ::-1, :, :]
+                .reshape(img["boards_high"] * a.boards, 64, 13)
+            )
+            for img in images
+        ])
         t1 = time.time()
-        matches = index.top_matches(tables, k=a.candidates, min_pieces=a.game_min_pieces)
+        matches = index.top_matches(tables, k=a.candidates, min_pieces=a.game_min_pieces, include_packed=True)
         print(f"searched {len(index):,} game positions in {len(index.shards)} shards for {len(tables)} boards "
-              f"in {time.time() - t1:.1f}s")
+              f"in {time.time() - t1:.2f}s")
         start = 0
         for img in images:
             n = len(img["coords"])
@@ -200,6 +230,14 @@ def cmd_download(a):
         if a.delete_pgn:
             path.unlink()
             ok_marker.unlink(missing_ok=True)
+
+
+def cmd_view(a):
+    png = Path(a.image)
+    json_path = Path(a.json) if a.json else png.with_suffix(".json")
+    out = Path(a.output) if a.output else png.with_suffix(".html")
+    out.write_text(view.build_page(png, json_path))
+    print(f"wrote {out}: hover a board for its game, click to open it on lichess.org")
 
 
 def cmd_verify(a):
@@ -307,6 +345,12 @@ def main():
     v = sub.add_parser("verify", help="re-check every FEN in a convert output")
     v.add_argument("json")
     v.set_defaults(func=cmd_verify)
+
+    w = sub.add_parser("view", help="make an HTML page where each board links to its lichess game")
+    w.add_argument("image", help="a convert output image")
+    w.add_argument("--json", help="its board listing (default: image name with .json)")
+    w.add_argument("-o", "--output", help="HTML file (default: image name with .html)")
+    w.set_defaults(func=cmd_view)
 
     a = p.parse_args()
     raise SystemExit(a.func(a) or 0)

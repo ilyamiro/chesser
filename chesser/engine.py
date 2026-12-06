@@ -1,15 +1,52 @@
 """Image -> grid of chessboards, each square an n x n tile (8 by default)."""
 
+import ctypes
+import functools
 import math
+import os
 import random
-from concurrent.futures import ProcessPoolExecutor
+import struct
+import subprocess
+import zlib
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from pathlib import Path
 
 import chess
 import numpy as np
 from PIL import Image
 
 from . import legality
+from .config import cache_dir
 from .sprites import NUM_OPTIONS, OUTLINE_LUM, THEMES, luminance, option_piece, piece_layers, shade
+
+HERE = Path(__file__).parent
+
+
+@functools.cache
+def _load_fast_kernel():
+    """Compile (when fast.c changed) and load the native OpenMP/AVX2 engine kernel."""
+    src, lib = HERE / "fast.c", cache_dir() / "_fast.so"
+    if not lib.exists() or lib.stat().st_mtime < src.stat().st_mtime:
+        tmp = lib.with_suffix(f".tmp.{os.getpid()}.so")
+        cmd = ["cc", "-O3", "-mavx2", "-mfma", "-mbmi2", "-mpopcnt", "-fopenmp",
+               "-shared", "-fPIC", str(src), "-o", str(tmp), "-lm"]
+        subprocess.run(cmd, check=True)
+        os.replace(tmp, lib)
+    so = ctypes.CDLL(str(lib))
+    p, i32, f64 = ctypes.c_void_p, ctypes.c_int, ctypes.c_double
+    so.quadrant_means_u8.restype = None
+    so.quadrant_means_u8.argtypes = [p, p, i32, i32, i32, p, p]
+    so.quadrant_means_f64.restype = None
+    so.quadrant_means_f64.argtypes = [p, i32, i32, i32, p, p]
+    so.square_costs_c.restype = None
+    so.square_costs_c.argtypes = [p, p, p, i32, i32, i32, i32, p, p, f64, f64, p, p, p, p, p, p]
+    so.synthesize_boards_c.restype = None
+    so.synthesize_boards_c.argtypes = [p, p, i32, i32, i32, i32, p, p, p]
+    so.verify_boards_c.restype = i32
+    so.verify_boards_c.argtypes = [p, p, i32, i32]
+    so.render_c.restype = None
+    so.render_c.argtypes = [i32, i32, i32, i32, p, p, p, p, p, p, p, p, i32, i32, p, f64, p, i32, i32]
+    return so
 
 KINGS = (6, 12)
 NON_KING = [o for o in range(NUM_OPTIONS) if o not in KINGS]
@@ -75,23 +112,43 @@ def load_target(path, boards_wide, boards_high=None, square_size=8):
     that crops away the least of the picture wins. The crop is centred and done
     at full resolution, before downscaling.
     """
-    img = Image.open(path).convert("RGB")
+    img = Image.open(path)
     w, h = img.size
     if boards_high is None:
         exact = boards_wide * h / w
         options = {max(1, math.floor(exact)), max(1, math.ceil(exact))}
         boards_high = min(options, key=lambda bh: cropped_fraction(w, h, boards_wide, bh))
-    t = boards_wide / boards_high
-    cw, ch = (round(h * t), h) if w / h > t else (w, round(w / t))
-    left, top = (w - cw) // 2, (h - ch) // 2
-    img = img.crop((left, top, left + cw, top + ch))
     board_px = 8 * square_size
-    img = img.resize((boards_wide * board_px, boards_high * board_px), Image.LANCZOS)
-    return luminance(np.asarray(img)), boards_high, cropped_fraction(w, h, boards_wide, boards_high)
+    out_w, out_h = boards_wide * board_px, boards_high * board_px
+    # Ask JPEG decoder for luma directly (skips chroma decoding, optionally IDCT-downscales).
+    if img.format == "JPEG":
+        img.draft("L", (out_w, out_h))
+    img = img.convert("L")
+    w2, h2 = img.size
+    t = boards_wide / boards_high
+    cw, ch = (round(h2 * t), h2) if w2 / h2 > t else (w2, round(w2 / t))
+    left, top = (w2 - cw) // 2, (h2 - ch) // 2
+    img = img.crop((left, top, left + cw, top + ch))
+    img = img.resize((out_w, out_h), Image.LANCZOS)
+    return np.asarray(img), boards_high, cropped_fraction(w, h, boards_wide, boards_high)
+
+
+def fit_contrast_lut(target_u8, palette, low_pct=1.0, high_pct=99.0):
+    """256-entry float64 LUT stretching a uint8 image's tones onto palette.tone_range."""
+    hist = np.bincount(target_u8.ravel(), minlength=256)
+    cdf = np.cumsum(hist)
+    n = cdf[-1]
+    lo = float(np.searchsorted(cdf, (low_pct / 100.0) * n))
+    hi = float(np.searchsorted(cdf, (high_pct / 100.0) * n))
+    t = np.clip((np.arange(256, dtype=np.float64) - lo) / max(hi - lo, 1e-9), 0.0, 1.0)
+    t_lo, t_hi = palette.tone_range
+    return np.ascontiguousarray(t_lo + t * (t_hi - t_lo), dtype=np.float64)
 
 
 def fit_contrast(target, palette, low_pct=1.0, high_pct=99.0):
     """Stretch the image's tones onto the range the tiles can actually reproduce."""
+    if target.dtype == np.uint8:
+        return fit_contrast_lut(target, palette, low_pct, high_pct)[target]
     lo, hi = np.percentile(target, [low_pct, high_pct])
     t = np.clip((target - lo) / max(hi - lo, 1e-9), 0, 1)
     lo, hi = palette.tone_range
@@ -129,49 +186,50 @@ def board_blur(values, sigma):
     return v.reshape(H, W)
 
 
-def square_costs(target, palette, smooth=0.5, smooth_radius=1.5):
+def square_costs(target, palette, smooth=0.5, smooth_radius=1.5, lut=None):
     """Per-square cost of every option, already minimised over all shading.
 
     Returns cost (H, W, 13), a Choice, and the light mask (H, W), where H, W
-    count squares. Cost is the mean squared error of the square's four quadrant
-    means. For a given piece, piece shade and base shade, each quadrant's mean is
-    linear in its background, so the best background per quadrant is solved in
-    closed form and clipped to base +- spread (and to the square's band).
-    Tiles that break the readability rule (palette.valid) are never chosen.
-
-    Smoothing: each base shade also costs smooth * (base - reference)^2, where
-    the reference is the photo's tone blurred over smooth_radius squares within
-    the board and clamped to the square's band. Nearby squares of one colour
-    therefore stay close unless the photo itself changes there.
+    count squares. If `lut` (256-entry float64) is given and `target` is uint8,
+    contrast mapping is fused directly into quadrant averaging.
     """
     n = palette.n
     H, W = target.shape[0] // n, target.shape[1] // n
-    blocks = target.reshape(H, n, W, n).transpose(0, 2, 1, 3)
-    q1h = np.eye(4)[palette.qmap]
-    T = np.einsum("hwij,ijq->hwq", blocks, q1h) / q1h.sum((0, 1))  # (H, W, 4)
-    light = light_mask(H, W)
-    band = palette.bands[light]  # (H, W, 2)
-    reference = np.clip(board_blur(T.mean(-1), smooth_radius), band[..., 0], band[..., 1])
-    a = palette.a[None, None]  # (1, 1, 13, 4)
-    has_bg = a > 0
+    kernel = _load_fast_kernel()
+    qmap_u8 = np.ascontiguousarray(palette.qmap, dtype=np.uint8)
+    T = np.empty((H, W, 4), dtype=np.float64)
+    if target.dtype == np.uint8:
+        t_u8 = np.ascontiguousarray(target, dtype=np.uint8)
+        lut_c = np.ascontiguousarray(lut if lut is not None else np.arange(256, dtype=np.float64), dtype=np.float64)
+        kernel.quadrant_means_u8(t_u8.ctypes.data, lut_c.ctypes.data, H, W, n, qmap_u8.ctypes.data, T.ctypes.data)
+    else:
+        t_f64 = np.ascontiguousarray(target, dtype=np.float64)
+        kernel.quadrant_means_f64(t_f64.ctypes.data, H, W, n, qmap_u8.ctypes.data, T.ctypes.data)
 
-    best = np.full((H, W, NUM_OPTIONS), np.inf)
-    best_ps = np.zeros((H, W, NUM_OPTIONS), dtype=np.int64)
-    best_bg = np.zeros((H, W, NUM_OPTIONS, 4))
-    for si in range(palette.bases.shape[1]):
-        base = palette.bases[light, si]  # (H, W)
-        lo = np.maximum(base - palette.spread, band[..., 0])[..., None, None]
-        hi = np.minimum(base + palette.spread, band[..., 1])[..., None, None]
-        for ps in range(len(palette.c)):
-            c = palette.c[ps][None, None]  # (1, 1, 13, 4)
-            ideal = np.where(has_bg, (T[:, :, None, :] - c) / np.where(has_bg, a, 1), base[..., None, None])
-            bg = np.clip(ideal, lo, hi)
-            err = ((T[:, :, None, :] - c - a * bg) ** 2).mean(-1) + smooth * ((base - reference) ** 2)[..., None]
-            err = np.where(palette.valid[light, si, ps], err, np.inf)
-            better = err < best
-            best[better] = err[better]
-            best_ps[better] = ps
-            best_bg[better] = bg[better]
+    light = light_mask(H, W)
+    light_u8 = np.ascontiguousarray(light, dtype=np.uint8)
+    band = palette.bands[light]  # (H, W, 2)
+    reference = np.ascontiguousarray(
+        np.clip(board_blur(T.mean(-1), smooth_radius), band[..., 0], band[..., 1]),
+        dtype=np.float64,
+    )
+    bases = np.ascontiguousarray(palette.bases, dtype=np.float64)
+    bands = np.ascontiguousarray(palette.bands, dtype=np.float64)
+    a_c = np.ascontiguousarray(palette.a, dtype=np.float64)
+    c_c = np.ascontiguousarray(palette.c, dtype=np.float64)
+    valid_c = np.ascontiguousarray(palette.valid, dtype=np.uint8)
+
+    best = np.empty((H, W, NUM_OPTIONS), dtype=np.float64)
+    best_ps = np.empty((H, W, NUM_OPTIONS), dtype=np.int64)
+    best_bg = np.empty((H, W, NUM_OPTIONS, 4), dtype=np.float64)
+    kernel.square_costs_c(
+        T.ctypes.data, reference.ctypes.data, light_u8.ctypes.data,
+        H, W, bases.shape[1], len(palette.c),
+        bases.ctypes.data, bands.ctypes.data,
+        float(palette.spread), float(smooth),
+        a_c.ctypes.data, c_c.ctypes.data, valid_c.ctypes.data,
+        best.ctypes.data, best_ps.ctypes.data, best_bg.ctypes.data,
+    )
     return best, Choice(best_ps, best_bg), light
 
 
@@ -305,53 +363,169 @@ def synthesize(args):
     return search.opts, search.total()
 
 
+def synthesize_all_fast(cost, boards_high, boards_wide, iters, seed, workers, max_promotions=1):
+    """Run native OpenMP free-form board synthesis. Returns (opts_u8 (N,64), turns (N,), errs (N,))."""
+    bh, bw = boards_high, boards_wide
+    # Slice all (bh*bw, 64, 13) board tables in one vectorized reshape (a1 = 0, flipped rank).
+    tables = np.ascontiguousarray(
+        cost.reshape(bh, 8, bw, 8, NUM_OPTIONS).transpose(0, 2, 1, 3, 4)[:, :, ::-1, :, :].reshape(bh * bw, 64, NUM_OPTIONS),
+        dtype=np.float64,
+    )
+    seeds = np.array(
+        [seed * 100003 + br * 1000 + bc for br in range(bh) for bc in range(bw)],
+        dtype=np.uint64,
+    )
+    N = bh * bw
+    out_opts = np.empty((N, 64), dtype=np.uint8)
+    out_turn = np.empty(N, dtype=np.uint8)
+    out_err = np.empty(N, dtype=np.float64)
+    kernel = _load_fast_kernel()
+    kernel.synthesize_boards_c(
+        tables.ctypes.data, seeds.ctypes.data, N, int(iters), int(max_promotions),
+        int(workers) if workers else 0,
+        out_opts.ctypes.data, out_turn.ctypes.data, out_err.ctypes.data,
+    )
+    return out_opts, out_turn, out_err
+
+
 def synthesize_all(cost, boards_high, boards_wide, iters, seed, workers, max_promotions=1):
-    jobs = [(board_cost(cost, br, bc), seed * 100003 + br * 1000 + bc, iters, max_promotions)
-            for br in range(boards_high) for bc in range(boards_wide)]
-    with ProcessPoolExecutor(max_workers=workers) as pool:
-        return list(pool.map(synthesize, jobs, chunksize=1))
+    out_opts, _, out_err = synthesize_all_fast(cost, boards_high, boards_wide, iters, seed, workers, max_promotions)
+    return [(out_opts[i].tolist(), float(out_err[i])) for i in range(len(out_err))]
+
+
+def verify_boards(opts_all, turns, max_promotions=8):
+    """Verify legality of (N, 64) uint8 boards in native C. Returns -1 if all legal, else first bad index."""
+    opts_c = np.ascontiguousarray(opts_all, dtype=np.uint8)
+    turns_c = np.ascontiguousarray(turns, dtype=np.int8) if turns is not None else None
+    return _load_fast_kernel().verify_boards_c(
+        opts_c.ctypes.data, turns_c.ctypes.data if turns_c is not None else None,
+        len(opts_c), int(max_promotions),
+    )
+
+
+_OPT_FEN = ("", "P", "N", "B", "R", "Q", "K", "p", "n", "b", "r", "q", "k")
+
+
+def opts_to_fen(opts, turn):
+    """Fast FEN builder equivalent to opts_to_board(opts, turn).fen()."""
+    ranks = []
+    for rank in range(7, -1, -1):
+        base = rank * 8
+        parts = []
+        empty = 0
+        for f in range(8):
+            o = opts[base + f]
+            if o:
+                if empty:
+                    parts.append(str(empty))
+                    empty = 0
+                parts.append(_OPT_FEN[o])
+            else:
+                empty += 1
+        if empty:
+            parts.append(str(empty))
+        ranks.append("".join(parts))
+    return f"{'/'.join(ranks)} {'w' if turn else 'b'} - - 0 1"
+
+
+def render_array(palette, grid, choice, light, scale=1, grid_px=0, grid_color=(20, 20, 20), grid_opacity=0.45):
+    """Render into a contiguous (out_h, out_w, 3) uint8 RGB numpy array using native C+OpenMP."""
+    H, W = grid.shape
+    n = palette.n
+    grid_i = np.asarray(grid)
+    sel = grid_i[..., None]
+    ps_sel = np.ascontiguousarray(np.take_along_axis(choice.piece_shade, sel, 2)[..., 0], dtype=np.uint8)
+    bg_sel = np.ascontiguousarray(np.take_along_axis(choice.background, sel[..., None], 2)[:, :, 0], dtype=np.float64)
+    grid_u8 = np.ascontiguousarray(grid_i, dtype=np.uint8)
+    light_u8 = np.ascontiguousarray(light, dtype=np.uint8)
+    pal_rgb = np.ascontiguousarray(palette.rgb, dtype=np.uint8)
+    pal_mask = np.ascontiguousarray(palette.mask, dtype=np.uint8)
+    qmap_u8 = np.ascontiguousarray(palette.qmap, dtype=np.uint8)
+    theme_colors = np.ascontiguousarray([palette.theme["dark"], palette.theme["light"]], dtype=np.float64)
+    gcolor = np.ascontiguousarray(grid_color, dtype=np.float64)
+
+    g = grid_px if grid_px > 0 else 0
+    size = 8 * n * scale
+    bh, bw = H // 8, W // 8
+    out_h = bh * size + (bh + 1) * g
+    out_w = bw * size + (bw + 1) * g
+    out = np.empty((out_h, out_w, 3), dtype=np.uint8)
+
+    _load_fast_kernel().render_c(
+        H, W, n, pal_rgb.shape[0],
+        grid_u8.ctypes.data, ps_sel.ctypes.data, bg_sel.ctypes.data, light_u8.ctypes.data,
+        pal_rgb.ctypes.data, pal_mask.ctypes.data, qmap_u8.ctypes.data, theme_colors.ctypes.data,
+        int(scale), int(g), gcolor.ctypes.data, float(grid_opacity),
+        out.ctypes.data, out_h, out_w,
+    )
+    return out
 
 
 def render(palette, grid, choice, light, scale=1, grid_px=0, grid_color=(20, 20, 20), grid_opacity=0.45):
-    """grid: (H, W) option per image square. Returns an RGB PIL image.
+    """grid: (H, W) option per image square. Returns an RGB PIL image."""
+    return Image.fromarray(render_array(palette, grid, choice, light, scale, grid_px, grid_color, grid_opacity))
 
-    grid_px > 0 inserts separator lines of that many (output) pixels between
-    boards and around the edge. They are added, never drawn over squares, and
-    are semi-transparent: grid_color blended over the average of the pixels on
-    either side of the line.
-    """
-    H, W = grid.shape
-    n = palette.n
-    sel = grid[..., None]
-    ps = np.take_along_axis(choice.piece_shade, sel, 2)[..., 0]  # (H, W)
-    bg = np.take_along_axis(choice.background, sel[..., None], 2)[:, :, 0]  # (H, W, 4)
-    bg_lum = bg[:, :, palette.qmap]  # (H, W, n, n)
-    base_rgb = np.where(light[..., None], 1, 0)
-    colors = np.array([palette.theme["dark"], palette.theme["light"]])[base_rgb[..., 0]]  # (H, W, 3)
-    tiles = shade(colors[:, :, None, None, :], bg_lum)
-    piece = palette.mask[grid][..., None]  # (H, W, n, n, 1)
-    tiles = np.where(piece, palette.rgb[ps, grid], tiles)
-    img = tiles.transpose(0, 2, 1, 3, 4).reshape(H * n, W * n, 3)
-    if scale > 1:
-        img = img.repeat(scale, 0).repeat(scale, 1)
-    if grid_px <= 0:
-        return Image.fromarray(img)
-    size, bh, bw, g = 8 * n * scale, H // 8, W // 8, grid_px
-    out = np.zeros((bh * size + (bh + 1) * g, bw * size + (bw + 1) * g, 3))
-    for br in range(bh):
-        for bc in range(bw):
-            y, x = g + br * (size + g), g + bc * (size + g)
-            out[y:y + size, x:x + size] = img[br * size:(br + 1) * size, bc * size:(bc + 1) * size]
-    color = np.asarray(grid_color, dtype=np.float64)
-    for i in range(bw + 1):  # vertical lines first; horizontal ones then blend over the crossings
-        x = i * (size + g)
-        sides = ([out[:, x - 1]] if i > 0 else []) + ([out[:, x + g]] if i < bw else [])
-        out[:, x:x + g] = ((1 - grid_opacity) * np.mean(sides, 0) + grid_opacity * color)[:, None]
-    for i in range(bh + 1):
-        y = i * (size + g)
-        sides = ([out[y - 1]] if i > 0 else []) + ([out[y + g]] if i < bh else [])
-        out[y:y + g] = ((1 - grid_opacity) * np.mean(sides, 0) + grid_opacity * color)[None]
-    return Image.fromarray(np.round(out).astype(np.uint8))
+
+def _adler32_combine(adler1, adler2, len2):
+    base = 65521
+    rem = len2 % base
+    sum1 = adler1 & 0xFFFF
+    sum2 = (rem * sum1) % base
+    sum1 += (adler2 & 0xFFFF) + base - 1
+    sum2 += ((adler1 >> 16) & 0xFFFF) + ((adler2 >> 16) & 0xFFFF) + base - rem
+    if sum1 >= base:
+        sum1 -= base
+    if sum1 >= base:
+        sum1 -= base
+    if sum2 >= (base << 1):
+        sum2 -= (base << 1)
+    if sum2 >= base:
+        sum2 -= base
+    return sum1 | (sum2 << 16)
+
+
+def save_image(arr, path, level=3):
+    """Save a (H, W, 3) uint8 RGB array; uses parallel zlib PNG encoding for .png outputs."""
+    if not str(path).lower().endswith(".png"):
+        Image.fromarray(arr).save(path)
+        return
+    H, W, _ = arr.shape
+    threads = min(os.cpu_count() or 1, 12) if arr.nbytes >= 262144 else 1
+    if threads <= 1 or H < threads:
+        raw = np.empty((H, W * 3 + 1), dtype=np.uint8)
+        raw[:, 0] = 0
+        raw[:, 1:] = arr.reshape(H, W * 3)
+        zstream = zlib.compress(raw.data, level)
+    else:
+        strips = np.array_split(arr, threads, axis=0)
+
+        def compress_strip(idx_strip):
+            idx, s = idx_strip
+            sh, sw, _ = s.shape
+            raw = np.empty((sh, sw * 3 + 1), dtype=np.uint8)
+            raw[:, 0] = 0
+            raw[:, 1:] = s.reshape(sh, sw * 3)
+            b = raw.data
+            c = zlib.compressobj(level, zlib.DEFLATED, -15)
+            if idx < threads - 1:
+                comp = c.compress(b) + c.flush(zlib.Z_SYNC_FLUSH)
+            else:
+                comp = c.compress(b) + c.flush(zlib.Z_FINISH)
+            return comp, zlib.adler32(b), raw.nbytes
+
+        with ThreadPoolExecutor(max_workers=threads) as ex:
+            parts = list(ex.map(compress_strip, enumerate(strips)))
+        adler = 1
+        for _, a, ln in parts:
+            adler = _adler32_combine(adler, a, ln)
+        zstream = b"\x78\x01" + b"".join(p[0] for p in parts) + struct.pack(">I", adler)
+
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    ihdr = struct.pack(">IIBBBBB", W, H, 8, 2, 0, 0, 0)
+    with open(path, "wb") as f:
+        f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zstream) + chunk(b"IEND", b""))
 
 
 def place_board(grid, br, bc, opts):

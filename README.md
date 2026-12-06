@@ -34,6 +34,20 @@ pip install .
 cargo install --path native   # chesser-indexer, chesser-play
 ```
 
+### Nix
+
+`default.nix` builds everything (Python app, `chesser-indexer`, `chesser-play`) and wraps `chesser` with the compiler and libzstd it needs at runtime.
+
+```sh
+nix-build && ./result/bin/chesser --help
+```
+
+In a NixOS or home-manager config:
+
+```nix
+environment.systemPackages = [ (pkgs.callPackage /home/you/Projects/chesser { }) ];
+```
+
 ## Real games: download and index
 
 `--games` needs an index of real positions. Build it once, before the first `convert --games`.

@@ -13,10 +13,10 @@ from .games import native_binary
 from .sprites import piece_option
 
 
-def synthesize(tables, beam=256, max_plies=120, min_plies=20, plausibility=2, max_promotions=1,
-               seed=0, threads=None):
-    """tables: (R, 64, 13) costs. Returns per board (opts, error, board, SAN moves)."""
-    cmd = [native_binary("chesser-play"), "--beam", str(beam), "--max-plies", str(max_plies),
+def synthesize_fast(tables, beam=256, max_plies=120, min_plies=20, plausibility=2, max_promotions=1,
+                    seed=0, threads=None):
+    """tables: (R, 64, 13) costs. Returns per board (opts_list, error, turn_bool, fen, san_list)."""
+    cmd = [native_binary("chesser-play"), "--rich", "--beam", str(beam), "--max-plies", str(max_plies),
            "--min-plies", str(min_plies), "--plausibility", str(plausibility),
            "--max-promotions", str(max_promotions), "--seed", str(seed)]
     if threads:
@@ -26,20 +26,21 @@ def synthesize(tables, beam=256, max_plies=120, min_plies=20, plausibility=2, ma
 
     results = [None] * len(tables)
     for line in out.splitlines():
-        idx, _, moves = line.split("\t")
-        board = chess.Board()
-        san = []
-        for uci in moves.split():
-            move = chess.Move.from_uci(uci)
-            if move not in board.legal_moves:
-                raise RuntimeError(f"board {idx}: illegal move {uci} in returned line")
-            san.append(board.san(move))
-            board.push(move)
-        opts = [piece_option(board.piece_at(sq)) for sq in range(64)]
-        table = tables[int(idx)]
+        idx_s, _, turn_s, opts_hex, fen, sans = line.split("\t")
+        idx = int(idx_s)
+        opts = [int(ch, 16) for ch in opts_hex]
+        table = tables[idx]
         err = float(table[np.arange(64), opts].sum())
-        results[int(idx)] = (opts, err, board, san)
+        turn = (turn_s == "w")
+        results[idx] = (opts, err, turn, fen, sans.split() if sans else [])
     return results
+
+
+def synthesize(tables, beam=256, max_plies=120, min_plies=20, plausibility=2, max_promotions=1,
+               seed=0, threads=None):
+    """tables: (R, 64, 13) costs. Returns per board (opts, error, board, san)."""
+    fast = synthesize_fast(tables, beam, max_plies, min_plies, plausibility, max_promotions, seed, threads)
+    return [(opts, err, chess.Board(fen), san) for opts, err, _, fen, san in fast]
 
 
 def pgn_moves(san):

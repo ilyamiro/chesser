@@ -19,4 +19,4 @@ chesser = "chesser.__main__:main"
 packages = ["chesser"]
 
 [tool.setuptools.package-data]
-chesser = ["match.c", "pieces/cburnett/*.svg"]
+chesser = ["match.c", "fast.c", "pieces/cburnett/*.svg"]
